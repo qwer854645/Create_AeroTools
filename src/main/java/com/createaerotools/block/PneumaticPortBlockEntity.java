@@ -57,7 +57,9 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
                 this,
                 new CenteredSideValueBoxTransform((state, face) ->
                         face.getAxis() != state.getValue(DrivePortBlock.FACING).getAxis()));
-        sideScroll.between(tenths(MIN_LENGTH), tenths(maxScrollLength()));
+        // SmartBlockEntity 在父类构造期间调用本方法，此时轴类型尚未初始化。
+        // 先使用控件的完整范围；读取 NBT / 绑定后再应用实际轴类型的范围。
+        sideScroll.between(tenths(MIN_LENGTH), tenths(1024.0D));
         sideScroll.withFormatter(value -> String.format("%.1f", value / 10.0D));
         sideScroll.withCallback(this::onSideScroll);
         sideScroll.onlyActiveWhen(this::showSideScroll);
