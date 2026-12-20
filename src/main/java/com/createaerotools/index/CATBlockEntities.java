@@ -11,17 +11,16 @@ import com.tterrag.registrate.util.entry.BlockEntityEntry;
 
 /** 方块实体注册表（含 Flywheel 视觉与 BER）。 */
 public final class CATBlockEntities {
-    public static final BlockEntityEntry<DrivePortBlockEntity> DRIVE_PORT = CAT.REGISTRATE
-            .blockEntity("drive_port", DrivePortBlockEntity::new)
-            .visual(() -> SingleAxisRotatingVisual.of(com.simibubi.create.AllPartialModels.SHAFT_HALF))
-            .validBlocks(CATBlocks.DRIVE_PORT)
-            .renderer(() -> DrivePortRenderer::new)
+    public static final BlockEntityEntry<com.createaerotools.block.StructureStabilizerBlockEntity> STRUCTURE_STABILIZER = CAT.REGISTRATE
+            .blockEntity("structure_stabilizer", com.createaerotools.block.StructureStabilizerBlockEntity::new)
+            .visual(() -> SingleAxisRotatingVisual::shaft)
+            .validBlocks(CATBlocks.STRUCTURE_STABILIZER)
             .register();
 
-    public static final BlockEntityEntry<PneumaticPortBlockEntity> PNEUMATIC_PORT = CAT.REGISTRATE
-            .blockEntity("pneumatic_port", PneumaticPortBlockEntity::new)
+    public static final BlockEntityEntry<PneumaticPortBlockEntity> DRIVE_PORT = CAT.REGISTRATE
+            .blockEntity("drive_port", PneumaticPortBlockEntity::new)
             .visual(() -> SingleAxisRotatingVisual.of(com.simibubi.create.AllPartialModels.SHAFT_HALF))
-            .validBlocks(CATBlocks.PNEUMATIC_PORT)
+            .validBlocks(CATBlocks.DRIVE_PORT)
             .renderer(() -> DrivePortRenderer::new)
             .register();
 

@@ -30,7 +30,7 @@ import java.util.UUID;
  * 连接成功后两端通过 Create 原生传播（{@link #addPropagationLocations} /
  * {@link #propagateRotationTo}）合并为同一网络，不是自定义应力桥。
  */
-public class DrivePortBlockEntity extends KineticBlockEntity {
+public class DrivePortBlockEntity extends KineticBlockEntity implements dev.ryanhcode.sable.api.block.BlockEntitySubLevelActor {
     private UUID portId = UUID.randomUUID();
     @Nullable
     private UUID partnerId;
@@ -40,6 +40,45 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
     private DriveShaftKind shaftKind = DriveShaftKind.BRASS;
     private LinkStatus status = LinkStatus.DISCONNECTED;
     private boolean chunkUnloaded;
+    private int cachedKineticSign;
+    private boolean physicalShaft;
+
+    /** Collision sleeve experiment is suspended, including links saved with its old marker. */
+    public boolean hasPhysicalShaft() { return false; }
+    private boolean assemblyMoving;
+
+    void beginAssemblyMove() {
+        assemblyMoving = true;
+        if (isLinked()) DriveShaftPhysics.destroy(isMaster() ? portId : partnerId);
+    }
+
+    void finishAssemblyMove() {
+        assemblyMoving = false;
+        DriveLinkTracker.register(this);
+    }
+
+    @Override
+    public Iterable<dev.ryanhcode.sable.sublevel.SubLevel> sable$getConnectionDependencies() {
+        DrivePortBlockEntity other = DriveLinkTracker.partner(this);
+        if (other == null || !portId.equals(other.partnerId())) return List.of();
+        var containing = dev.ryanhcode.sable.companion.SableCompanion.INSTANCE.getContaining(other);
+        if (containing == dev.ryanhcode.sable.companion.SableCompanion.INSTANCE.getContaining(this)) return List.of();
+        return containing instanceof dev.ryanhcode.sable.sublevel.SubLevel sub && !sub.isRemoved()
+                ? List.of(sub) : List.of();
+    }
+
+    @Override
+    public Iterable<dev.ryanhcode.sable.sublevel.SubLevel> sable$getLoadingDependencies() {
+        return sable$getConnectionDependencies();
+    }
+
+    @Override
+    public void sable$physicsTick(dev.ryanhcode.sable.sublevel.ServerSubLevel sub,
+                                 dev.ryanhcode.sable.api.physics.handle.RigidBodyHandle handle, double dt) {
+        if (!assemblyMoving) {
+            DriveShaftPhysics.actorTick(this, sub, dt);
+        }
+    }
 
     public DrivePortBlockEntity(BlockEntityType<?> type, BlockPos pos, BlockState state) {
         super(type, pos, state);
@@ -113,6 +152,7 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
     }
 
     public void bind(DrivePortBlockEntity partner, double length, boolean isMaster, DriveShaftKind kind) {
+        physicalShaft = false;
         this.partnerId = partner.portId;
         this.master = isMaster;
         this.restLength = length;
@@ -122,8 +162,10 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
     }
 
     public void clearLink() {
+        physicalShaft = false;
         boolean wasLive = status == LinkStatus.CONNECTED;
         partnerId = null;
+        cachedKineticSign = 0;
         master = false;
         restLength = 0.0D;
         shaftKind = DriveShaftKind.BRASS;
@@ -175,9 +217,27 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
      * 沿安山端动能轴的有符号 1:1 传动比。两端世界轴向相反则取反。
      */
     private float kineticRatio(DrivePortBlockEntity other) {
+        return cachedKineticSign == 0 ? measuredKineticSign(other, 0) : cachedKineticSign;
+    }
+
+    private int measuredKineticSign(DrivePortBlockEntity other, int previous) {
         Vec3 axisA = WorldSpace.worldNormal(this, facing().getOpposite());
         Vec3 axisB = WorldSpace.worldNormal(other, other.facing().getOpposite());
-        return axisA.dot(axisB) < 0.0D ? -1.0F : 1.0F;
+        double dot = axisA.dot(axisB);
+        if (previous != 0 && Math.abs(dot) < 0.1D) return previous;
+        return dot < 0.0D ? -1 : 1;
+    }
+
+    void refreshKineticSign(DrivePortBlockEntity other) {
+        int sign = measuredKineticSign(other, cachedKineticSign);
+        int previous = cachedKineticSign;
+        int otherPrevious = other.cachedKineticSign;
+        cachedKineticSign = sign;
+        other.cachedKineticSign = sign;
+        if ((previous != 0 && previous != sign) || (otherPrevious != 0 && otherPrevious != sign)) {
+            rebuildKineticLinks();
+            other.rebuildKineticLinks();
+        }
     }
 
     @Override
@@ -211,6 +271,8 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
     public void tick() {
         super.tick();
         if (level != null && !level.isClientSide) {
+            // Assembly moves are synchronous. A surviving old endpoint means the move aborted.
+            if (assemblyMoving && !isRemoved()) finishAssemblyMove();
             DriveLinkTracker.tick(this);
         }
     }
@@ -224,7 +286,9 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
 
     @Override
     public void remove() {
-        if (chunkUnloaded) {
+        if (assemblyMoving) {
+            DriveLinkTracker.unregister(this);
+        } else if (chunkUnloaded) {
             DriveLinkTracker.onChunkUnloaded(this);
         } else if (level != null && !level.isClientSide) {
             DriveLinkTracker.onBlockGone(this);
@@ -257,6 +321,7 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
     protected void write(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket) {
         super.write(tag, registries, clientPacket);
         tag.putUUID("PortId", portId);
+        tag.putBoolean("PhysicalShaft", physicalShaft);
         if (partnerId != null) {
             tag.putUUID("PartnerId", partnerId);
             tag.putBoolean("Master", master);
@@ -269,6 +334,7 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
     @Override
     protected void read(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket) {
         super.read(tag, registries, clientPacket);
+        physicalShaft = false;
         UUID previous = portId;
         if (tag.hasUUID("PortId")) {
             portId = tag.getUUID("PortId");
@@ -322,9 +388,7 @@ public class DrivePortBlockEntity extends KineticBlockEntity {
 
         Lang.builder(CreateAeroTools.MOD_ID)
                 .translate("goggle.drive_kind",
-                        Component.translatable(shaftKind == DriveShaftKind.BRASS
-                                        ? "createaerotools.goggle.drive_kind_brass"
-                                        : "createaerotools.goggle.drive_kind_andesite")
+                        Component.translatable(shaftKind.descriptionKey())
                                 .withStyle(ChatFormatting.GOLD))
                 .style(ChatFormatting.GRAY)
                 .forGoggles(tooltip);

@@ -3,6 +3,7 @@ package com.createaerotools.block;
 import com.createaerotools.CreateAeroTools;
 import com.createaerotools.config.CATConfig;
 import com.createaerotools.util.WorldSpace;
+import com.createaerotools.util.ControlInput;
 import com.simibubi.create.foundation.blockEntity.behaviour.BlockEntityBehaviour;
 import com.simibubi.create.foundation.blockEntity.behaviour.CenteredSideValueBoxTransform;
 import com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour;
@@ -19,6 +20,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
+import org.joml.Quaterniond;
+import org.joml.Vector3d;
 
 /**
  * 铜质气动端口。
@@ -44,6 +47,18 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
     private boolean updatingScroll;
     private int lastRedstone = -1;
     private boolean actuationLatched;
+    private boolean directGuide;
+    private Quaterniond guideFrame;
+    private String guideStatus = "waiting";
+    private int guideStatusTicks;
+
+    public boolean usesDirectGuide() {
+        return controlsLength() && directGuide && guideFrame != null;
+    }
+
+    public Quaterniond guideFrame() {
+        return new Quaterniond(guideFrame);
+    }
 
     public PneumaticPortBlockEntity(BlockEntityType<?> type, BlockPos pos, BlockState state) {
         super(type, pos, state);
@@ -69,7 +84,7 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
 
     @Override
     public boolean controlsLength() {
-        return true;
+        return shaftKind().advanced();
     }
 
     /**
@@ -78,6 +93,7 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
      */
     @Override
     public double snapLength() {
+        if (!controlsLength()) return super.snapLength();
         double max = maxLengthForKind();
         if (max <= 0.0D) {
             return Double.POSITIVE_INFINITY;
@@ -87,7 +103,7 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
 
     @Override
     public boolean wantsLengthActuation() {
-        if (!isLinked()) {
+        if (!isLinked() || !controlsLength()) {
             actuationLatched = false;
             return false;
         }
@@ -121,27 +137,36 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
 
     @Override
     public double desiredLength() {
+        if (!controlsLength()) return super.desiredLength();
         if (targetLength >= MIN_LENGTH) {
-            return targetLength;
+            return hasPhysicalShaft() && isLinked() ? Math.clamp(targetLength, minControlLength(), maxScrollLength()) : targetLength;
         }
         return restLength() >= MIN_LENGTH ? restLength() : MIN_LENGTH;
     }
 
     @Override
     public boolean springsToTarget() {
+        if (!controlsLength()) return super.springsToTarget();
         // Idle linked pneumatic shafts must not spring/impulse — that launches on link.
         return wantsLengthActuation();
     }
 
     @Override
     public void bind(DrivePortBlockEntity partner, double length, boolean isMaster, DriveShaftKind kind) {
+        var here = WorldSpace.worldLinkAnchor(this, facing());
+        var there = WorldSpace.worldLinkAnchor(partner, partner.facing());
+        var direction = isMaster ? there.subtract(here) : here.subtract(there);
+        Quaterniond worldFrame = new Quaterniond().rotationTo(new Vector3d(1, 0, 0),
+                new Vector3d(direction.x, direction.y, direction.z).normalize());
+        guideFrame = new Quaterniond(WorldSpace.poseOf(this).orientation()).conjugate().mul(worldFrame);
+        directGuide = true;
         super.bind(partner, length, isMaster, kind);
         // Keep the linked length as the target. Do not snap to redstone on the next tick
         // (power 0 would become 0.5 blocks and yank the crafts apart/together).
         setTargetLength(length, true);
         lastRedstone = currentRedstonePower();
         refreshSideScrollMode();
-        if (kind == DriveShaftKind.BRASS) {
+        if (kind.redstoneControlled()) {
             syncSignalScaleToPartner();
         }
     }
@@ -149,6 +174,9 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
     @Override
     public void clearLink() {
         super.clearLink();
+        directGuide = false;
+        guideFrame = null;
+        guideStatus = "waiting";
         targetLength = 0.0D;
         lastRedstone = -1;
         actuationLatched = false;
@@ -160,10 +188,23 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
     public void tick() {
         super.tick();
         Level level = getLevel();
-        if (level == null || level.isClientSide || !isLinked() || !isMaster()) {
+        if (level == null || level.isClientSide || !isLinked() || !isMaster() || !controlsLength()) {
             return;
         }
-        if (shaftKind() == DriveShaftKind.BRASS) {
+        if (usesDirectGuide() && ++guideStatusTicks >= 10) {
+            guideStatusTicks = 0;
+            String next = DriveShaftPhysics.status(this);
+            if (!next.equals(guideStatus)) {
+                guideStatus = next;
+                sendData();
+            }
+            if (DriveLinkTracker.partner(this) instanceof PneumaticPortBlockEntity other
+                    && !next.equals(other.guideStatus)) {
+                other.guideStatus = next;
+                other.sendData();
+            }
+        }
+        if (shaftKind().redstoneControlled()) {
             tickRedstoneLength();
         }
     }
@@ -182,10 +223,12 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
     }
 
     private void applyRedstoneTarget(int power, boolean syncPartner) {
-        double max = maxLengthForKind();
-        double span = Math.max(0.0D, max - MIN_LENGTH);
-        double fraction = (power / 15.0D) * (signalScalePercent / 100.0D);
-        double target = MIN_LENGTH + span * fraction;
+        // 不限制链接距离时，控制行程仍使用控件可表达的有限上限。
+        double target = ControlInput.signalLength(power, signalScalePercent, maxLengthForKind());
+        if (hasPhysicalShaft() && isLinked()) {
+            double fraction = Math.clamp(power / 15.0D * signalScalePercent / 100.0D, 0, 1);
+            target = minControlLength() + (maxScrollLength() - minControlLength()) * fraction;
+        }
         setTargetLength(target, syncPartner);
     }
 
@@ -218,7 +261,7 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
     }
 
     private boolean showSideScroll() {
-        return isLinked() && (shaftKind() == DriveShaftKind.ANDESITE || shaftKind() == DriveShaftKind.BRASS);
+        return isLinked() && controlsLength();
     }
 
     private void onSideScroll(int value) {
@@ -237,7 +280,7 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
         if (sideScroll == null) {
             return;
         }
-        boolean brass = isLinked() && shaftKind() == DriveShaftKind.BRASS;
+        boolean brass = isLinked() && shaftKind().redstoneControlled();
         brassScaleMode = brass;
         updatingScroll = true;
         try {
@@ -248,7 +291,8 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
                 sideScroll.setValue(signalScalePercent);
             } else {
                 sideScroll.setLabel(Component.translatable("createaerotools.pneumatic.length"));
-                sideScroll.between(tenths(MIN_LENGTH), tenths(maxScrollLength()));
+                sideScroll.between((int) Math.ceil(minControlLength() * 10.0D),
+                        Math.max((int) Math.ceil(minControlLength() * 10.0D), (int) Math.floor(maxScrollLength() * 10.0D)));
                 sideScroll.withFormatter(v -> String.format("%.1f", v / 10.0D));
                 int lengthValue = tenths(targetLength >= MIN_LENGTH ? targetLength : MIN_LENGTH);
                 sideScroll.setValue(lengthValue);
@@ -283,7 +327,7 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
         if (changed) {
             notifyUpdate();
             // Always remap from the master so either end's scroll takes effect.
-            if (isLinked() && shaftKind() == DriveShaftKind.BRASS) {
+            if (isLinked() && shaftKind().redstoneControlled()) {
                 PneumaticPortBlockEntity controller = controllingPneumatic();
                 if (controller != null) {
                     int power = controller.currentRedstonePower();
@@ -324,9 +368,11 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
     }
 
     private void setTargetLength(double length, boolean syncPartner) {
-        double max = maxLengthForKind();
-        double upper = Double.isFinite(max) && max > MIN_LENGTH ? max : 1024.0D;
-        double clamped = Mth.clamp(length, MIN_LENGTH, upper);
+        if (!Double.isFinite(length)) {
+            return;
+        }
+        double upper = maxScrollLength();
+        double clamped = Mth.clamp(length, minControlLength(), upper);
         int scrollValue = tenths(clamped);
         if (Math.abs(targetLength - clamped) < 0.001D
                 && (!brassScaleMode && sideScroll != null && sideScroll.getValue() == scrollValue)) {
@@ -355,9 +401,13 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
     }
 
     private double maxScrollLength() {
-        return Math.max(MIN_LENGTH, maxLengthForKind() == Double.POSITIVE_INFINITY
-                ? 1024.0D
-                : maxLengthForKind());
+        double maximum = ControlInput.maxControlLength(maxLengthForKind());
+        return hasPhysicalShaft() && isLinked()
+                ? Math.max(minControlLength(), Math.min(maximum, TelescopicShaft.maximum(restLength()))) : maximum;
+    }
+
+    private double minControlLength() {
+        return hasPhysicalShaft() && isLinked() ? Math.max(MIN_LENGTH, TelescopicShaft.minimum(restLength())) : MIN_LENGTH;
     }
 
     private static int tenths(double length) {
@@ -367,15 +417,35 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
     @Override
     protected void write(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket) {
         super.write(tag, registries, clientPacket);
+        tag.putInt("ShaftControlsVersion", 1);
         tag.putInt("SignalScale", signalScalePercent);
+        if (clientPacket) tag.putString("GuideStatus", guideStatus);
         if (isLinked()) {
             tag.putDouble("TargetLength", targetLength);
+            if (usesDirectGuide()) {
+                tag.putInt("PneumaticModel", 1);
+                tag.putDouble("GuideX", guideFrame.x);
+                tag.putDouble("GuideY", guideFrame.y);
+                tag.putDouble("GuideZ", guideFrame.z);
+                tag.putDouble("GuideW", guideFrame.w);
+            }
         }
     }
 
     @Override
     protected void read(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket) {
         super.read(tag, registries, clientPacket);
+        if (clientPacket) {
+            String received = tag.getString("GuideStatus");
+            guideStatus = received.equals("ready") || received.equals("limited") ? received : "waiting";
+        }
+        directGuide = tag.getInt("PneumaticModel") == 1;
+        guideFrame = directGuide ? new Quaterniond(tag.getDouble("GuideX"), tag.getDouble("GuideY"),
+                tag.getDouble("GuideZ"), tag.getDouble("GuideW")) : null;
+        if (guideFrame != null) {
+            if (ControlInput.validOrientation(guideFrame.lengthSquared())) guideFrame.normalize();
+            else { guideFrame = null; directGuide = false; }
+        }
         if (tag.contains("SignalScale")) {
             signalScalePercent = Mth.clamp(tag.getInt("SignalScale"), MIN_SIGNAL_SCALE, MAX_SIGNAL_SCALE);
         } else {
@@ -388,18 +458,33 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
         } else {
             targetLength = 0.0D;
         }
+        if (isLinked()) {
+            double fallback = Double.isFinite(restLength()) ? restLength() : MIN_LENGTH;
+            targetLength = Mth.clamp(Double.isFinite(targetLength) ? targetLength : fallback,
+                    minControlLength(), maxScrollLength());
+        }
         refreshSideScrollMode();
     }
 
     @Override
     public boolean addToGoggleTooltip(List<Component> tooltip, boolean isPlayerSneaking) {
         super.addToGoggleTooltip(tooltip, isPlayerSneaking);
-        if (!isLinked()) {
+        if (!isLinked() || !controlsLength()) {
             return true;
         }
         Lang.builder(CreateAeroTools.MOD_ID)
                 .translate("goggle.pneumatic_header")
                 .forGoggles(tooltip);
+        Lang.builder(CreateAeroTools.MOD_ID)
+                .translate(usesDirectGuide() ? "goggle.pneumatic_model_direct" : "goggle.pneumatic_model_legacy")
+                .style(ChatFormatting.GRAY)
+                .forGoggles(tooltip);
+        if (usesDirectGuide() && !hasPhysicalShaft()) {
+            Lang.builder(CreateAeroTools.MOD_ID)
+                    .translate("goggle.pneumatic_guide_" + guideStatus)
+                    .style(ChatFormatting.GRAY)
+                    .forGoggles(tooltip);
+        }
         Lang.builder(CreateAeroTools.MOD_ID)
                 .translate("goggle.pneumatic_target", String.format("%.1f", desiredLength()))
                 .style(ChatFormatting.AQUA)
@@ -413,7 +498,7 @@ public class PneumaticPortBlockEntity extends DrivePortBlockEntity {
                     .style(ChatFormatting.GRAY)
                     .forGoggles(tooltip);
         }
-        if (shaftKind() == DriveShaftKind.BRASS) {
+        if (shaftKind().redstoneControlled()) {
             Lang.builder(CreateAeroTools.MOD_ID)
                     .translate("goggle.pneumatic_control_redstone")
                     .style(ChatFormatting.DARK_GRAY)

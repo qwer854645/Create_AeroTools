@@ -16,6 +16,7 @@ import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.Tag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
@@ -122,6 +123,10 @@ public final class StructureGroups {
         ServerSubLevelContainer container = SubLevelContainer.getContainer(level);
         for (ServerSubLevel subLevel : group) {
             if (subLevel.isRemoved()) {
+                // A previous removal can mark the body removed before a later callback fails.
+                if (container.getSubLevel(subLevel.getUniqueId()) == subLevel) {
+                    container.removeSubLevel(subLevel, SubLevelRemovalReason.REMOVED);
+                }
                 continue;
             }
             subLevel.getPlot().kickAllEntities();
@@ -140,7 +145,26 @@ public final class StructureGroups {
      * 整组恢复：任一结构失败就移除本次创建的结构，保留原始收纳数据供重试。
      * 不允许部分释放，否则关节的 UUID 依赖会指向尚未恢复的结构。
      */
-    public static RestoreOutcome restore(ServerLevel level, List<CompoundTag> stored, Vec3 releaseAt, @Nullable UUID anchorId) {
+    public static RestoreOutcome restore(ServerLevel level, List<CompoundTag> stored, Vec3 releaseAt, @Nullable UUID anchorId,
+                                         ItemStack capsule) {
+        if (CapsuleStorage.isPending(capsule)) return new RestoreOutcome(0);
+        // Plot snapshots contain absolute local references. Never relocate by editing
+        // plot_x/z alone, and never begin a partial restore into occupied storage.
+        ServerSubLevelContainer destination = SubLevelContainer.getContainer(level);
+        Set<Integer> requestedPlots = new HashSet<>();
+        for (CompoundTag payload : stored) {
+            CompoundTag plot = payload.getCompound("plot");
+            int x = plot.getInt("plot_x");
+            int z = plot.getInt("plot_z");
+            int side = 1 << destination.getLogSideLength();
+            if (x < 0 || z < 0 || x >= side || z >= side) return new RestoreOutcome(0);
+            int index = destination.getIndex(x, z);
+            if (!requestedPlots.add(index) || destination.getOccupancy().get(index)
+                    || destination.getSubLevel(x, z) != null) {
+                CreateAeroTools.LOGGER.warn("Capsule restore deferred: storage plot {},{} is occupied", x, z);
+                return new RestoreOutcome(0);
+            }
+        }
         Map<UUID, UUID> remap = new HashMap<>();
         Vec3 anchorPos = null;
         record Entry(CompoundTag working) {
@@ -169,10 +193,10 @@ public final class StructureGroups {
             anchorPos = CapsulePayloads.posePosition(entries.getFirst().working);
         }
         Vec3 delta = anchorPos == null ? Vec3.ZERO : releaseAt.subtract(anchorPos);
+        Map<UUID, UUID> references = new HashMap<>(remap);
+        for (Entry entry : entries) CapsuleReferences.collectPortIds(entry.working, references);
         for (Entry entry : entries) {
-            UUID oldId = entry.working.getUUID("uuid");
-            entry.working.putUUID("uuid", remap.get(oldId));
-            remapDependencies(entry.working, remap);
+            CapsuleReferences.remap(entry.working, references);
             CapsulePayloads.stripVelocities(entry.working);
             CapsulePayloads.translateBy(entry.working, delta.x, delta.y, delta.z);
         }
@@ -183,8 +207,14 @@ public final class StructureGroups {
         }
 
         int loaded = 0;
+        Set<UUID> attempted = new HashSet<>();
+        // Protect every internal port, including endpoints not yet loaded when loading fails.
+        Set<UUID> ports = new HashSet<>(references.values());
+        ports.removeAll(remap.values());
         try {
             for (CompoundTag payload : sortByDependencies(worklist)) {
+                attempted.add(payload.getUUID("uuid"));
+                CapsuleStorage.prepareRollback(capsule, level, attempted, ports);
                 ServerSubLevel sub = SubLevelSerializer.fullyLoad(level, SubLevelSerializer.fromData(payload));
                 if (sub == null || sub.isRemoved()) {
                     throw new IllegalStateException("Structure did not load: " + payload.getUUID("uuid"));
@@ -201,23 +231,27 @@ public final class StructureGroups {
         } catch (RuntimeException exception) {
             // 同时检查容器：加载器可能先注册结构，再在后续步骤抛异常。
             ServerSubLevelContainer container = SubLevelContainer.getContainer(level);
-            List<ServerSubLevel> created = new ArrayList<>();
-            for (UUID id : remap.values()) {
-                var sub = container.getSubLevel(id);
-                if (sub instanceof ServerSubLevel server && !server.isRemoved()) {
-                    created.add(server);
-                }
-            }
-            beginRemoval(created);
+            DriveLinkTracker.beginCapsuleRemovalIds(ports);
+            Set<UUID> remaining = new HashSet<>(attempted);
             try {
-                removeAll(level, created);
+                for (UUID id : attempted) {
+                    var sub = container.getSubLevel(id);
+                    try {
+                        if (sub instanceof ServerSubLevel server) removeAll(level, List.of(server));
+                        if (container.getSubLevel(id) == null) remaining.remove(id);
+                    } catch (RuntimeException cleanupFailure) {
+                        exception.addSuppressed(cleanupFailure);
+                    }
+                    CapsuleStorage.prepareRollback(capsule, level, remaining, ports);
+                }
             } finally {
                 endRemoval();
             }
-            CreateAeroTools.LOGGER.warn("Could not restore structure group; rolled back {} structures",
-                    created.size(), exception);
+            CreateAeroTools.LOGGER.warn("Could not restore structure group; {} structures still require cleanup",
+                    remaining.size(), exception);
             return new RestoreOutcome(0);
         }
+        CapsuleStorage.clearRollback(capsule);
         return new RestoreOutcome(loaded);
     }
 
@@ -243,19 +277,6 @@ public final class StructureGroups {
         }
         group.put(id, other);
         queue.add(other);
-    }
-
-    private static void remapDependencies(CompoundTag payload, Map<UUID, UUID> remap) {
-        if (!payload.contains("loading_dependencies", Tag.TAG_LIST)) {
-            return;
-        }
-        ListTag deps = payload.getList("loading_dependencies", Tag.TAG_INT_ARRAY);
-        ListTag remapped = new ListTag();
-        for (int i = 0; i < deps.size(); i++) {
-            UUID old = NbtUtils.loadUUID(deps.get(i));
-            remapped.add(NbtUtils.createUUID(remap.getOrDefault(old, old)));
-        }
-        payload.put("loading_dependencies", remapped);
     }
 
     private static List<CompoundTag> sortByDependencies(List<CompoundTag> payloads) {

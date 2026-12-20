@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    { "item": "createaerotools:drive_shaft" },
+    { "item": "create:precision_mechanism" }
+  ],
+  "result": { "count": 1, "id": "createaerotools:smart_spring_shaft" }
+}

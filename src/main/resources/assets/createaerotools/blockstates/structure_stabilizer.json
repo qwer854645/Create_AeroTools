@@ -1,0 +1,10 @@
+{
+  "variants": {
+    "facing=north": { "model": "createaerotools:block/structure_stabilizer" },
+    "facing=south": { "model": "createaerotools:block/structure_stabilizer" },
+    "facing=west": { "model": "createaerotools:block/structure_stabilizer", "y": 90 },
+    "facing=east": { "model": "createaerotools:block/structure_stabilizer", "y": 90 },
+    "facing=up": { "model": "createaerotools:block/structure_stabilizer", "x": 90 },
+    "facing=down": { "model": "createaerotools:block/structure_stabilizer", "x": 90 }
+  }
+}

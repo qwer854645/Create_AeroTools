@@ -10,6 +10,18 @@ import com.tterrag.registrate.util.entry.ItemEntry;
 
 /** 物品注册表。 */
 public final class CATItems {
+    public static final ItemEntry<DriveShaftItem> ANDESITE_UNIVERSAL_SHAFT = CAT.REGISTRATE
+            .item("andesite_universal_shaft", properties -> new DriveShaftItem(properties, DriveShaftKind.FIXED))
+            .register();
+
+    public static final ItemEntry<DriveShaftItem> VARIABLE_SPRING_SHAFT = CAT.REGISTRATE
+            .item("variable_spring_shaft", properties -> new DriveShaftItem(properties, DriveShaftKind.VARIABLE))
+            .register();
+
+    public static final ItemEntry<DriveShaftItem> SMART_SPRING_SHAFT = CAT.REGISTRATE
+            .item("smart_spring_shaft", properties -> new DriveShaftItem(properties, DriveShaftKind.SMART))
+            .register();
+
     public static final ItemEntry<DriveShaftItem> DRIVE_SHAFT = CAT.REGISTRATE
             .item("drive_shaft", properties -> new DriveShaftItem(properties, DriveShaftKind.BRASS))
             .register();

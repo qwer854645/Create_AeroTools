@@ -46,9 +46,13 @@ public class DriveShaftItem extends Item {
 
     @Override
     public void appendHoverText(ItemStack stack, TooltipContext context, List<Component> tooltip, TooltipFlag flag) {
-        String key = kind == DriveShaftKind.BRASS
-                ? "createaerotools.tooltip.drive_shaft_use"
-                : "createaerotools.tooltip.andesite_drive_shaft_use";
+        String key = switch (kind) {
+            case BRASS -> "createaerotools.tooltip.drive_shaft_use";
+            case ANDESITE -> "createaerotools.tooltip.andesite_drive_shaft_use";
+            case VARIABLE -> "createaerotools.tooltip.variable_spring_shaft_use";
+            case SMART -> "createaerotools.tooltip.smart_spring_shaft_use";
+            case FIXED -> "createaerotools.tooltip.andesite_universal_shaft_use";
+        };
         tooltip.add(Component.translatable(key).withStyle(ChatFormatting.GRAY));
     }
 }

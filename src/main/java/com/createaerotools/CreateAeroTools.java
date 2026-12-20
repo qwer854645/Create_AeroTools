@@ -69,6 +69,7 @@ public class CreateAeroTools {
 
         modContainer.registerConfig(ModConfig.Type.SERVER, CATConfig.SERVER_SPEC);
         modEventBus.addListener(CreateAeroTools::onCommonSetup);
+        modEventBus.addListener(LegacyRegistryAliases::register);
 
         NeoForge.EVENT_BUS.addListener(CreateAeroTools::onServerTick);
         NeoForge.EVENT_BUS.addListener(CreateAeroTools::onPhysicsTick);

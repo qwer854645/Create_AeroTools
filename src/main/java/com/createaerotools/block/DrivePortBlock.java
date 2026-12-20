@@ -33,7 +33,25 @@ import org.jetbrains.annotations.Nullable;
  * 安山端接 Create 轴、黄铜端接万向轴的传动端口方块。
  * FACING 指向黄铜（链接）端。
  */
-public class DrivePortBlock extends DirectionalKineticBlock implements IBE<DrivePortBlockEntity> {
+public class DrivePortBlock extends DirectionalKineticBlock implements IBE<DrivePortBlockEntity>,
+        dev.ryanhcode.sable.api.block.BlockSubLevelAssemblyListener {
+
+    @Override
+    public void beforeMove(net.minecraft.server.level.ServerLevel from, net.minecraft.server.level.ServerLevel to,
+                           BlockState state, BlockPos oldPos, BlockPos newPos) {
+        if (from.getBlockEntity(oldPos) instanceof DrivePortBlockEntity port) port.beginAssemblyMove();
+    }
+
+    @Override
+    public void afterMove(net.minecraft.server.level.ServerLevel from, net.minecraft.server.level.ServerLevel to,
+                          BlockState state, BlockPos oldPos, BlockPos newPos) {
+        if (to.getBlockEntity(newPos) instanceof DrivePortBlockEntity port) {
+            port.finishAssemblyMove();
+            port.notifyUpdate();
+            DrivePortBlockEntity partner = DriveLinkTracker.partner(port);
+            if (partner != null) partner.notifyUpdate();
+        }
+    }
     // 安山（动能）端与方块面齐平；黄铜（链接）端是较短的尖端
     private static final VoxelShape SHAPE_UP = Block.box(3.0D, 0.0D, 3.0D, 13.0D, 10.0D, 13.0D);
     private static final VoxelShape SHAPE_DOWN = Block.box(3.0D, 6.0D, 3.0D, 13.0D, 16.0D, 13.0D);
@@ -65,7 +83,7 @@ public class DrivePortBlock extends DirectionalKineticBlock implements IBE<Drive
     @Override
     protected ItemInteractionResult useItemOn(ItemStack stack, BlockState state, Level level, BlockPos pos,
                                               Player player, InteractionHand hand, BlockHitResult hit) {
-        if (!CATItems.DRIVE_SHAFT.isIn(stack) && !CATItems.ANDESITE_DRIVE_SHAFT.isIn(stack)) {
+        if (!(stack.getItem() instanceof com.createaerotools.item.DriveShaftItem)) {
             return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
         }
         if (level.isClientSide) {

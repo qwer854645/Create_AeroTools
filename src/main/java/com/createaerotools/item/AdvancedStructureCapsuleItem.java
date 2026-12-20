@@ -61,6 +61,12 @@ public class AdvancedStructureCapsuleItem extends Item {
             return InteractionResult.PASS;
         }
         Level level = context.getLevel();
+        if (CapsuleStorage.isPending(stack)) {
+            if (level instanceof ServerLevel server) {
+                CapsuleStorage.retry(server, player, stack);
+            }
+            return InteractionResult.SUCCESS;
+        }
         if (level.getBlockEntity(context.getClickedPos()) instanceof CapsuleStationBlockEntity) {
             if (level.isClientSide) {
                 return InteractionResult.SUCCESS;
@@ -109,6 +115,12 @@ public class AdvancedStructureCapsuleItem extends Item {
     @Override
     public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
         ItemStack stack = player.getItemInHand(hand);
+        if (CapsuleStorage.isPending(stack)) {
+            if (level instanceof ServerLevel server) {
+                CapsuleStorage.retry(server, player, stack);
+            }
+            return InteractionResultHolder.success(stack);
+        }
         if (hasStructures(stack) && isBound(stack)) {
             if (level.isClientSide) {
                 return InteractionResultHolder.success(stack);
@@ -164,6 +176,10 @@ public class AdvancedStructureCapsuleItem extends Item {
 
     @Override
     public void appendHoverText(ItemStack stack, TooltipContext context, List<Component> tooltip, TooltipFlag flag) {
+        if (CapsuleStorage.isPending(stack)) {
+            tooltip.add(Component.translatable("createaerotools.message.capsule_storage_pending").withStyle(ChatFormatting.RED));
+            return;
+        }
         if (hasStructures(stack)) {
             tooltip.add(Component.translatable("createaerotools.tooltip.adv_capsule_filled",
                             CapsulePayloads.storedName(stack), storedCount(stack))
@@ -274,13 +290,10 @@ public class AdvancedStructureCapsuleItem extends Item {
         }
         itemTag.remove(TAG_BOUND_POS);
         itemTag.remove(TAG_BOUND_DIM);
+        CapsuleStorage.prepare(itemTag, serverLevel, group);
         stack.set(DataComponents.CUSTOM_DATA, CustomData.of(itemTag));
-
-        StructureGroups.beginRemoval(group);
-        try {
-            StructureGroups.removeAll(serverLevel, group);
-        } finally {
-            StructureGroups.endRemoval();
+        if (!CapsuleStorage.complete(serverLevel, player, stack)) {
+            return false;
         }
         player.displayClientMessage(Component.translatable("createaerotools.message.adv_capsule_stored",
                 CapsulePayloads.storedName(stack), payloads.size()), true);
@@ -318,7 +331,7 @@ public class AdvancedStructureCapsuleItem extends Item {
             return false;
         }
         UUID anchor = itemTag.hasUUID(TAG_ANCHOR) ? itemTag.getUUID(TAG_ANCHOR) : null;
-        StructureGroups.RestoreOutcome outcome = StructureGroups.restore(serverLevel, payloads, at, anchor);
+        StructureGroups.RestoreOutcome outcome = StructureGroups.restore(serverLevel, payloads, at, anchor, stack);
         if (!outcome.anyLoaded()) {
             player.displayClientMessage(Component.translatable("createaerotools.message.capsule_release_fail")
                     .withStyle(ChatFormatting.RED), true);

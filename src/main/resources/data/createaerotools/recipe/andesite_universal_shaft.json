@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    { "item": "createaerotools:andesite_drive_shaft" },
+    { "item": "create:andesite_alloy" }
+  ],
+  "result": { "count": 1, "id": "createaerotools:andesite_universal_shaft" }
+}

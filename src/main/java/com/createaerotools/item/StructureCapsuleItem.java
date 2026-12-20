@@ -1,13 +1,10 @@
 package com.createaerotools.item;
 
 import com.createaerotools.config.CATConfig;
-import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
-import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.companion.SableCompanion;
 import dev.ryanhcode.sable.companion.SubLevelAccess;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
 import dev.ryanhcode.sable.sublevel.SubLevel;
-import dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason;
 import dev.ryanhcode.sable.sublevel.storage.serialization.SubLevelData;
 import dev.ryanhcode.sable.sublevel.storage.serialization.SubLevelSerializer;
 import net.minecraft.ChatFormatting;
@@ -54,6 +51,10 @@ public class StructureCapsuleItem extends Item {
         if (context.getLevel().isClientSide) {
             return InteractionResult.SUCCESS;
         }
+        if (CapsuleStorage.isPending(stack) && context.getLevel() instanceof ServerLevel server) {
+            CapsuleStorage.retry(server, player, stack);
+            return InteractionResult.SUCCESS;
+        }
         if (hasStructure(stack)) {
             return release(context.getLevel(), player, stack, CapsulePayloads.releaseAgainst(context, storedPayload(stack)))
                     ? InteractionResult.SUCCESS : InteractionResult.FAIL;
@@ -65,6 +66,12 @@ public class StructureCapsuleItem extends Item {
     @Override
     public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
         ItemStack stack = player.getItemInHand(hand);
+        if (CapsuleStorage.isPending(stack)) {
+            if (level instanceof ServerLevel server) {
+                CapsuleStorage.retry(server, player, stack);
+            }
+            return InteractionResultHolder.success(stack);
+        }
         if (!hasStructure(stack)) {
             if (!level.isClientSide) {
                 player.displayClientMessage(Component.translatable("createaerotools.message.capsule_empty")
@@ -95,6 +102,10 @@ public class StructureCapsuleItem extends Item {
 
     @Override
     public void appendHoverText(ItemStack stack, TooltipContext context, List<Component> tooltip, TooltipFlag flag) {
+        if (CapsuleStorage.isPending(stack)) {
+            tooltip.add(Component.translatable("createaerotools.message.capsule_storage_pending").withStyle(ChatFormatting.RED));
+            return;
+        }
         if (hasStructure(stack)) {
             tooltip.add(Component.translatable("createaerotools.tooltip.capsule_filled",
                             CapsulePayloads.storedName(stack))
@@ -160,16 +171,10 @@ public class StructureCapsuleItem extends Item {
         } else {
             itemTag.remove(CapsulePayloads.TAG_NAME);
         }
+        CapsuleStorage.prepare(itemTag, serverLevel, List.of(subLevel));
         stack.set(DataComponents.CUSTOM_DATA, CustomData.of(itemTag));
-
-        StructureGroups.beginRemoval(List.of(subLevel));
-        try {
-            subLevel.getPlot().kickAllEntities();
-            subLevel.deleteAllEntities();
-            ServerSubLevelContainer container = SubLevelContainer.getContainer(serverLevel);
-            container.removeSubLevel(subLevel, SubLevelRemovalReason.REMOVED);
-        } finally {
-            StructureGroups.endRemoval();
+        if (!CapsuleStorage.complete(serverLevel, player, stack)) {
+            return false;
         }
 
         player.displayClientMessage(Component.translatable("createaerotools.message.capsule_stored",
@@ -194,7 +199,7 @@ public class StructureCapsuleItem extends Item {
         CompoundTag payload = itemTag.getCompound(TAG_STRUCTURE).copy();
         CapsulePayloads.stripForBasicCapsule(payload);
         // 与高级收纳器共用加载与回滚路径；加载器抛异常也不能留下半个结构。
-        StructureGroups.RestoreOutcome outcome = StructureGroups.restore(serverLevel, List.of(payload), at, null);
+        StructureGroups.RestoreOutcome outcome = StructureGroups.restore(serverLevel, List.of(payload), at, null, stack);
         if (!outcome.anyLoaded()) {
             player.displayClientMessage(Component.translatable("createaerotools.message.capsule_release_fail")
                     .withStyle(ChatFormatting.RED), true);

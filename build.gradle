@@ -97,6 +97,8 @@ configurations {
 }
 
 dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
     implementation("com.tterrag.registrate:Registrate:${registrate_version}")
 
     compileOnly("com.simibubi.create:create-${minecraft_version}:${create_version}") {
@@ -123,6 +125,14 @@ dependencies {
     }
 }
 
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+// NBT and SavedData regression tests need the mapped Minecraft classes too.
+sourceSets.test.compileClasspath += sourceSets.main.compileClasspath
+sourceSets.test.runtimeClasspath += sourceSets.main.compileClasspath
+
 tasks.register('copyDevMods', Copy) {
     into file('run/mods')
     from('libs') {
@@ -130,6 +140,20 @@ tasks.register('copyDevMods', Copy) {
     }
     from configurations.devRuntimeMods
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    doFirst {
+        // Preserve old development jars instead of leaving duplicate Sable mod IDs.
+        def backupDir = file('run/dev-mod-backups')
+        fileTree('run/mods').matching { include 'sable-neoforge-*.jar' }.each { previous ->
+            if (previous.name != "sable-neoforge-${minecraft_version}-${sable_version}.jar") {
+                backupDir.mkdirs()
+                def target = new File(backupDir, previous.name)
+                if (target.exists()) {
+                    target = new File(backupDir, "${System.currentTimeMillis()}-${previous.name}")
+                }
+                java.nio.file.Files.move(previous.toPath(), target.toPath())
+            }
+        }
+    }
 }
 
 tasks.matching { it.name == 'runClient' || it.name == 'runServer' }.configureEach {
@@ -213,7 +237,8 @@ tasks.register('verifyModResources') {
         fileTree('src/main').matching {
             include '**/*.java', '**/*.json', '**/*.toml'
         }.each { source ->
-            if (source.getText('UTF-8').contains('createstructurecoupling')) {
+            if (source.name != 'LegacyRegistryAliases.java'
+                    && source.getText('UTF-8').contains('createstructurecoupling')) {
                 errors.add("Legacy namespace: ${relativePath(source)}")
             }
         }

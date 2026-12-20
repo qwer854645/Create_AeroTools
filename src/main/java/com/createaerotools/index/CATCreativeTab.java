@@ -25,6 +25,13 @@ public final class CATCreativeTab {
             .icon(() -> CATItems.STRUCTURE_CAPSULE.asStack())
             .displayItems((parameters, output) -> {
                 Set<Item> displayedItems = new LinkedHashSet<>();
+                // Keep shafts together, colliding types before non-colliding types.
+                for (Item shaft : new Item[]{CATItems.ANDESITE_UNIVERSAL_SHAFT.get(), CATItems.DRIVE_SHAFT.get(),
+                        CATItems.ANDESITE_DRIVE_SHAFT.get(), CATItems.VARIABLE_SPRING_SHAFT.get(),
+                        CATItems.SMART_SPRING_SHAFT.get()}) {
+                    displayedItems.add(shaft);
+                    output.accept(new ItemStack(shaft));
+                }
                 for (var item : CAT.REGISTRATE.getAll(Registries.ITEM)) {
                     Item registeredItem = item.get();
                     if (displayedItems.add(registeredItem)) {

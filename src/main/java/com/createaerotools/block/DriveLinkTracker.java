@@ -1,26 +1,20 @@
 package com.createaerotools.block;
 
-import com.createaerotools.config.CATConfig;
 import com.createaerotools.util.WorldSpace;
 import com.simibubi.create.AllItems;
 import dev.ryanhcode.sable.sublevel.SubLevel;
 import dev.ryanhcode.sable.sublevel.system.SubLevelPhysicsSystem;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.component.DataComponents;
-import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
-import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.ItemInteractionResult;
-import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
@@ -47,8 +41,7 @@ import java.util.function.Consumer;
  * </ul>
  */
 public final class DriveLinkTracker {
-    /** 轴物品上记录的第一次选中端口（Create 传送带风格：跟物品走，不跟玩家走）。 */
-    private static final String FIRST_PORT = "FirstPort";
+    /** Loaded endpoints, separated by logical side. */
     private static final Map<UUID, DrivePortBlockEntity> SERVER = new ConcurrentHashMap<>();
     private static final Map<UUID, DrivePortBlockEntity> CLIENT = new ConcurrentHashMap<>();
     /** 端口暂时消失（组装/拆解）时等待对端回来的宽限条目。 */
@@ -63,6 +56,11 @@ public final class DriveLinkTracker {
     }
 
     public static void register(DrivePortBlockEntity be) {
+        if (WorldSpace.parentLevel(be) instanceof ServerLevel level) {
+            BrokenDriveLinks broken = BrokenDriveLinks.get(level);
+            if (be.isLinked() && broken.contains(be.portId(), be.partnerId())) be.clearLink();
+            if (!be.isLinked()) broken.acknowledge(be.portId());
+        }
         ports(be).put(be.portId(), be);
         if (be.getLevel() != null && !be.getLevel().isClientSide) {
             ORPHANS.remove(be.portId());
@@ -130,6 +128,25 @@ public final class DriveLinkTracker {
 
     public static void endCapsuleRemoval() {
         CAPSULE_SUSPEND.clear();
+    }
+
+    /** 收纳重试时继续保护已写入快照的内部轴，避免部分移除后额外掉轴。 */
+    public static Set<UUID> capsuleLinkIds(Collection<? extends SubLevel> group) {
+        Set<UUID> ids = new HashSet<>();
+        for (DrivePortBlockEntity be : List.copyOf(SERVER.values())) {
+            DrivePortBlockEntity other = partner(be);
+            if (!be.isRemoved() && be.isLinked() && onGroup(be, group)
+                    && other != null && onGroup(other, group)) {
+                ids.add(be.portId());
+                ids.add(other.portId());
+            }
+        }
+        return ids;
+    }
+
+    public static void beginCapsuleRemovalIds(Collection<UUID> ids) {
+        CAPSULE_SUSPEND.clear();
+        CAPSULE_SUSPEND.addAll(ids);
     }
 
     /**
@@ -318,9 +335,19 @@ public final class DriveLinkTracker {
             message(player, reject, true);
             return ItemInteractionResult.FAIL;
         }
-        first.bind(be, length, true, DriveShaftKind.from(stack));
-        be.bind(first, length, false, DriveShaftKind.from(stack));
-        DriveShaftPhysics.sync(first, be);
+        if (WorldSpace.parentLevel(be) instanceof ServerLevel server) {
+            BrokenDriveLinks.get(server).reconnect(first.portId(), be.portId());
+        }
+        // Stable endpoint ordering makes guided joint axes independent of click order.
+        DrivePortBlockEntity master = first;
+        DrivePortBlockEntity slave = be;
+        if (first instanceof PneumaticPortBlockEntity && first.portId().compareTo(be.portId()) > 0) {
+            master = be;
+            slave = first;
+        }
+        master.bind(slave, length, true, DriveShaftKind.from(stack));
+        slave.bind(master, length, false, DriveShaftKind.from(stack));
+        DriveShaftPhysics.sync(master, slave);
         first.rebuildKineticLinks();
         be.rebuildKineticLinks();
         clearSelection(stack);
@@ -372,6 +399,7 @@ public final class DriveLinkTracker {
             return;
         }
         DriveShaftPhysics.sync(be, partner);
+        be.refreshKineticSign(partner);
         be.setStatus(DrivePortBlockEntity.LinkStatus.CONNECTED);
         partner.setStatus(DrivePortBlockEntity.LinkStatus.CONNECTED);
     }
@@ -441,47 +469,13 @@ public final class DriveLinkTracker {
             if (midDistSq > reachPad * reachPad) {
                 continue;
             }
-            double dist = rayHitsSegment(origin, look, reach, from, to, hitRadiusSq);
+            double dist = com.createaerotools.util.ShaftPicking.rayHitsSegment(origin, look, reach, from, to, hitRadiusSq);
             if (dist >= 0.0D && dist < bestDist) {
                 bestDist = dist;
                 best = be;
             }
         }
         return best == null ? null : new ShaftHit(best, bestDist);
-    }
-
-    /**
-     * @return distance along the look ray to the closest point on the segment, or {@code -1} if no hit
-     */
-    private static double rayHitsSegment(Vec3 origin, Vec3 look, double reach, Vec3 a, Vec3 b, double radiusSq) {
-        Vec3 ab = b.subtract(a);
-        double abLenSq = ab.lengthSqr();
-        if (abLenSq < 1.0E-6D) {
-            return -1.0D;
-        }
-        // Closest points between ray origin+t*look (t in [0, reach]) and segment a+s*ab (s in [0,1]).
-        double aa = look.dot(look);
-        double bb = abLenSq;
-        double abDot = look.dot(ab);
-        Vec3 w0 = origin.subtract(a);
-        double aw = look.dot(w0);
-        double bw = ab.dot(w0);
-        double denom = aa * bb - abDot * abDot;
-        double t;
-        double s;
-        if (denom < 1.0E-8D) {
-            t = Mth.clamp(-aw / Math.max(aa, 1.0E-8D), 0.0D, reach);
-            s = Mth.clamp((ab.dot(origin.add(look.scale(t)).subtract(a))) / bb, 0.0D, 1.0D);
-        } else {
-            t = Mth.clamp((abDot * bw - bb * aw) / denom, 0.0D, reach);
-            s = Mth.clamp((aa * bw - abDot * aw) / denom, 0.0D, 1.0D);
-        }
-        Vec3 onRay = origin.add(look.scale(t));
-        Vec3 onSeg = a.add(ab.scale(s));
-        if (onRay.distanceToSqr(onSeg) > radiusSq) {
-            return -1.0D;
-        }
-        return t;
     }
 
     private record ShaftHit(DrivePortBlockEntity master, double distance) {
@@ -492,13 +486,26 @@ public final class DriveLinkTracker {
             return;
         }
         DrivePortBlockEntity partner = partner(be);
+        if (WorldSpace.parentLevel(be) instanceof ServerLevel level) {
+            BrokenDriveLinks broken = BrokenDriveLinks.get(level);
+            if (broken.contains(be.portId(), be.partnerId())) {
+                be.clearLink();
+                broken.acknowledge(be.portId());
+                return;
+            }
+            // Loaded endpoints are cleared synchronously below. Only the missing side
+            // needs a durable notification when it returns.
+            if (partner == null) broken.record(be.partnerId(), be.portId());
+            broken.acknowledge(be.portId());
+            if (partner != null) broken.acknowledge(partner.portId());
+        }
         UUID masterId = be.isMaster() ? be.portId() : be.partnerId();
         if (masterId != null) {
             DriveShaftPhysics.destroy(masterId);
         }
         playAt(be, giveToPlayer ? SoundEvents.ITEM_FRAME_REMOVE_ITEM : SoundEvents.CHAIN_BREAK,
                 0.8F, giveToPlayer ? 1.1F : 0.65F);
-        dropShaft(be, partner, player, giveToPlayer);
+        ShaftRecovery.refund(be, partner, player, giveToPlayer);
         UUID portId = be.portId();
         UUID partnerId = be.partnerId();
         be.clearLink();
@@ -540,62 +547,15 @@ public final class DriveLinkTracker {
     @Nullable
     public static String validateLink(DrivePortBlockEntity a, DrivePortBlockEntity b, double length,
                                       DriveShaftKind kind) {
-        boolean pneumaticA = a instanceof PneumaticPortBlockEntity;
-        boolean pneumaticB = b instanceof PneumaticPortBlockEntity;
-        if (pneumaticA != pneumaticB) {
-            return "createaerotools.message.pneumatic_mismatch";
-        }
-        if (a.isLinked() || b.isLinked()) {
-            return "createaerotools.message.drive_already_linked";
-        }
-        // 气动 / 传动端口各自用独立的轴长上限
-        double max = kind.maxLinkLengthFor(a);
-        if (max > 0.0D && Double.isFinite(max) && length > max) {
-            return "createaerotools.message.drive_too_far";
-        }
-        if (length < 0.35D) {
-            return "createaerotools.message.drive_too_close";
-        }
-        if (!facingAllowsLink(a, b)) {
-            return "createaerotools.message.drive_bad_angle";
-        }
-        return null;
-    }
-
-    /**
-     * Reject only when a port faces so far away from the shaft that the link would go
-     * through the block — mild misalignment is fine (the joint is built along the real shaft).
-     */
-    private static boolean facingAllowsLink(DrivePortBlockEntity a, DrivePortBlockEntity b) {
-        Vec3 from = WorldSpace.worldLinkAnchor(a, a.facing());
-        Vec3 to = WorldSpace.worldLinkAnchor(b, b.facing());
-        Vec3 delta = to.subtract(from);
-        double len = delta.length();
-        if (len < 1.0E-6D) {
-            return false;
-        }
-        Vec3 dir = delta.scale(1.0D / len);
-        Vec3 normalA = WorldSpace.worldNormal(a, a.facing());
-        Vec3 normalB = WorldSpace.worldNormal(b, b.facing());
-        // Allow up to sideways + configured swing; only block clearly reverse facings.
-        double maxOff = Math.toRadians(90.0D + CATConfig.SERVER.driveMaxAngle.get());
-        double offA = Math.acos(Mth.clamp(normalA.dot(dir), -1.0D, 1.0D));
-        double offB = Math.acos(Mth.clamp(normalB.dot(new Vec3(-dir.x, -dir.y, -dir.z)), -1.0D, 1.0D));
-        return offA <= maxOff && offB <= maxOff;
+        return ShaftLinkRules.validate(a, b, length, kind);
     }
 
     @Nullable
     public static DrivePortBlockEntity selectedPort(ItemStack stack, Level level) {
-        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
-        if (data == null) {
-            return null;
-        }
-        CompoundTag tag = data.copyTag();
-        if (!tag.hasUUID(FIRST_PORT)) {
-            return null;
-        }
+        UUID selected = ShaftSelection.get(stack);
+        if (selected == null) return null;
         Map<UUID, DrivePortBlockEntity> ports = level.isClientSide ? CLIENT : SERVER;
-        DrivePortBlockEntity be = ports.get(tag.getUUID(FIRST_PORT));
+        DrivePortBlockEntity be = ports.get(selected);
         if (be == null || be.isRemoved()) {
             if (!level.isClientSide) {
                 clearSelection(stack);
@@ -605,80 +565,21 @@ public final class DriveLinkTracker {
         return be;
     }
 
-    private static void dropShaft(DrivePortBlockEntity a, @Nullable DrivePortBlockEntity b, @Nullable Player player,
-                                  boolean giveToPlayer) {
-        ItemStack shaft = a.shaftKind().asStack();
-        if (giveToPlayer && player != null) {
-            // Always try inventory first — including creative. Skipping addItem on instabuild
-            // made capsule recovery look like the shaft was swallowed.
-            // addItem 会原地扣除已入包数量；掉落同一栈中剩余的物品。
-            player.addItem(shaft);
-            if (shaft.isEmpty()) {
-                return;
-            }
-            Level level = player.level();
-            if (level instanceof ServerLevel) {
-                Vec3 at = player.position();
-                ItemEntity entity = new ItemEntity(level, at.x, at.y + 0.1D, at.z, shaft);
-                entity.setDeltaMovement(0.0D, 0.15D, 0.0D);
-                entity.setPickUpDelay(10);
-                level.addFreshEntity(entity);
-                return;
-            }
-        }
-        Level level = WorldSpace.parentLevel(a);
-        if (!(level instanceof ServerLevel)) {
-            level = b != null ? WorldSpace.parentLevel(b) : null;
-        }
-        if (!(level instanceof ServerLevel)) {
-            return;
-        }
-        Vec3 at = breakPoint(a, b);
-        ItemEntity entity = new ItemEntity(level, at.x, at.y, at.z, shaft);
-        entity.setDeltaMovement(0.0D, 0.15D, 0.0D);
-        entity.setPickUpDelay(10);
-        level.addFreshEntity(entity);
-    }
-
-    private static Vec3 breakPoint(DrivePortBlockEntity a, @Nullable DrivePortBlockEntity b) {
-        Vec3 at = WorldSpace.worldLinkAnchor(a, a.facing());
-        Level level = WorldSpace.parentLevel(a);
-        if (b != null && WorldSpace.parentLevel(b) == level) {
-            at = at.add(WorldSpace.worldLinkAnchor(b, b.facing())).scale(0.5D);
-        }
-        return at;
-    }
-
     private static void playAt(DrivePortBlockEntity be, SoundEvent sound, float volume, float pitch) {
         Level level = WorldSpace.parentLevel(be);
         if (level == null) {
             return;
         }
-        Vec3 at = breakPoint(be, partner(be));
+        Vec3 at = ShaftRecovery.breakPoint(be, partner(be));
         level.playSound(null, at.x, at.y, at.z, sound, SoundSource.BLOCKS, volume, pitch);
     }
 
     public static void storeSelection(ItemStack stack, DrivePortBlockEntity be) {
-        CompoundTag tag = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
-        tag.putUUID(FIRST_PORT, be.portId());
-        stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        ShaftSelection.store(stack, be.portId());
     }
 
     public static void clearSelection(ItemStack stack) {
-        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
-        if (data == null) {
-            return;
-        }
-        CompoundTag tag = data.copyTag();
-        if (!tag.hasUUID(FIRST_PORT)) {
-            return;
-        }
-        tag.remove(FIRST_PORT);
-        if (tag.isEmpty()) {
-            stack.remove(DataComponents.CUSTOM_DATA);
-        } else {
-            stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
-        }
+        ShaftSelection.clear(stack);
     }
 
     private static void message(Player player, String key, boolean warn) {
